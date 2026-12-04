@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Время намаза</string>
+    <string name="widget_name">Ближайший намаз</string>
+    <string name="widget_description">Показывает ближайший намаз и его время</string>
+</resources>
