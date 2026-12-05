@@ -1,0 +1,82 @@
+name: Сборка APK
+
+on:
+  push:
+    branches: [ main, claude/android-prayer-time-app-d3ny5a ]
+    paths: [ "PrayerTimes/**", ".github/workflows/build-apk.yml" ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-apk-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: PrayerTimes
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      # Один и тот же отладочный ключ между сборками — чтобы новая версия ставилась поверх старой.
+      - name: Отладочный ключ из кэша
+        uses: actions/cache@v4
+        with:
+          path: ~/.android/debug.keystore
+          key: android-debug-keystore
+
+      - name: Тесты парсера
+        run: |
+          chmod +x gradlew
+          ./gradlew :parser:test --console=plain 2>&1 | tee ../test.log; exit ${PIPESTATUS[0]}
+
+      - name: Сборка APK
+        run: ./gradlew assembleDebug --console=plain 2>&1 | tee ../build.log; exit ${PIPESTATUS[0]}
+
+      - name: Ошибки сборки в аннотации
+        if: failure()
+        working-directory: .
+        run: |
+          grep -hE '^e: ' build.log 2>/dev/null | head -40 | while IFS= read -r line; do
+            f=$(echo "$line" | sed -E 's#^e: file://.*/(PrayerTimes/[^:]+):[0-9]+:[0-9]+ .*#\1#')
+            l=$(echo "$line" | sed -E 's#^e: file://.*/PrayerTimes/[^:]+:([0-9]+):[0-9]+ .*#\1#')
+            m=$(echo "$line" | sed -E 's#^e: file://[^ ]*:[0-9]+:[0-9]+ ##')
+            echo "::error file=$f,line=$l::$m"
+          done
+          # Остальные ошибки (Gradle, ресурсы, тесты) — одной аннотацией на лог
+          for f in build.log test.log; do
+            [ -f "$f" ] || continue
+            grep -qE '^e: ' "$f" && continue
+            msg=$(grep -E 'What went wrong|error|FAILED|Exception|AAPT' -A4 "$f" | head -50 | sed 's/%/%25/g' | sed ':a;N;$!ba;s/\n/%0A/g')
+            [ -n "$msg" ] && echo "::error title=$f::$msg"
+          done
+          true
+
+      - name: Переименовать APK
+        run: cp app/build/outputs/apk/debug/app-debug.apk app/build/outputs/apk/debug/namaz.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: namaz-apk
+          path: PrayerTimes/app/build/outputs/apk/debug/namaz.apk
+
+      - name: Релиз (ссылка для скачивания с телефона)
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: apk-${{ github.run_number }}
+          name: Время намаза — сборка ${{ github.run_number }}
+          target_commitish: ${{ github.sha }}
+          make_latest: true
+          body: Скачайте файл namaz.apk ниже и откройте его на телефоне.
+          files: PrayerTimes/app/build/outputs/apk/debug/namaz.apk
