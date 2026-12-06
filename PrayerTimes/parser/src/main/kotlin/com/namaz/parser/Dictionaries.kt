@@ -7,8 +7,8 @@ object Dictionaries {
 
     val prayers: Map<Prayer, List<String>> = mapOf(
         Prayer.FAJR to listOf("фаджр", "фаджир", "фаджар", "бомдод", "субх", "субх", "утренний", "fajr", "subh", "bomdod"),
-        Prayer.SUNRISE to listOf("восход", "офтоббаромад", "офтобзанӣ", "офтоб", "шурук", "sunrise", "shuruq"),
-        Prayer.DHUHR to listOf("зухр", "зухур", "зуҳр", "пешин", "полуденный", "dhuhr", "zuhr", "peshin"),
+        Prayer.SUNRISE to listOf("восход", "тулӯиофтоб", "тулуиофтоб", "тулӯи", "офтоббаромад", "офтобзанӣ", "офтоб", "шурук", "sunrise", "shuruq"),
+        Prayer.DHUHR to listOf("зухр", "зухур", "зуҳр", "пешин", "қиём", "киём", "полуденный", "dhuhr", "zuhr", "peshin"),
         Prayer.ASR to listOf("аср", "дигар", "asr", "digar"),
         Prayer.MAGHRIB to listOf("магриб", "магреб", "мағриб", "шом", "maghrib", "shom"),
         Prayer.ISHA to listOf("иша", "ишо", "хуфтон", "хуфтан", "ясту", "ятсы", "isha", "xufton", "khufton", "yastu"),

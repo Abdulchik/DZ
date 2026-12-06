@@ -44,6 +44,13 @@ object ScheduleParser {
 
     // ---------- Публичный API ----------
 
+    private data class Stage(
+        val layout: Layout,
+        val raw: List<RawDay>,
+        val columns: List<DetectedColumn>,
+        val headerBottom: Int? = null,
+    )
+
     fun parse(tokens: List<OcrToken>, today: LocalDate = LocalDate.now()): ParseResult {
         val rows = buildRows(tokens)
         val allItems = rows.flatMap { it.items }
@@ -53,18 +60,32 @@ object ScheduleParser {
         val prayerRowTimes = prayerRows.sumOf { it.times.size }
         val dayRowTimes = timeRows.filter { it !in prayerRows }.sumOf { it.times.size }
 
-        val (layout, raw, columns) = when {
+        val (layout, raw0, columns, headerBottom) = when {
             prayerRows.size >= 3 && prayerRowTimes >= dayRowTimes -> parsePrayerRows(rows, prayerRows)
             timeRows.isNotEmpty() -> parseDayRows(rows)
-            else -> Triple(Layout.NONE, emptyList(), emptyList())
+            else -> Stage(Layout.NONE, emptyList(), emptyList())
         }
 
         // Месяц и год: из дат в строках, затем из заголовка.
-        val month = raw.mapNotNull { it.dateInfo.month }.mostFrequent()
-            ?: allItems.filter { it.kind == Kind.WORD }.mapNotNull { Dictionaries.matchMonth(it.text) }.mostFrequent()
-        val year = raw.mapNotNull { it.dateInfo.year }.mostFrequent()
-            ?: allItems.filter { it.kind == Kind.YEAR || it.kind == Kind.DATE }
+        // Названия месяцев на странице («Ноябр - Декабр» — оба), по порядку появления.
+        val pageMonths = allItems.filter { it.kind == Kind.WORD || it.kind == Kind.OTHER }
+            .flatMap { it.text.split(Regex("""[^\p{L}]+""")) }
+            .mapNotNull { Dictionaries.matchMonth(it) }
+        var month = raw0.mapNotNull { it.dateInfo.month }.mostFrequent() ?: pageMonths.earliestCyclic()
+        var year = raw0.mapNotNull { it.dateInfo.year }.mostFrequent()
+            ?: allItems.filter { it.kind != Kind.TIME && it.kind != Kind.INT }
                 .mapNotNull { yearRe.find(it.text)?.groupValues?.get(1)?.toInt() }.mostFrequent()
+
+        // Самая надёжная подсказка — дни недели: подбираем столбец чисел, месяц и год,
+        // при которых числа совпадают с днями недели (и учитываем переход 30 → 1).
+        var raw = raw0
+        DateInference.infer(raw, pageMonths.toSet(), year, today)?.let { inf ->
+            raw = raw.map { rd -> rd.copy(dateInfo = rd.dateInfo.copy(dayOfMonth = rd.dateInfo.dayColumns.getOrNull(inf.column) ?: rd.dateInfo.dayOfMonth)) }
+            if (raw.none { it.dateInfo.month != null }) {
+                month = inf.month
+                year = inf.year
+            }
+        }
 
         val hasDayNumbers = raw.any { it.dateInfo.dayOfMonth != null }
         val needsMonthYear = hasDayNumbers && (month == null || year == null)
@@ -82,6 +103,7 @@ object ScheduleParser {
             layout = layout, rawDays = raw, columns = columns, month = month, year = year,
             days = emptyList(), needsColumnConfirmation = needsConfirmation,
             needsMonthYear = needsMonthYear, warnings = warnings,
+            headerBottom = headerBottom,
         )
         return reassemble(base, today = today)
     }
@@ -145,15 +167,29 @@ object ScheduleParser {
         }
     }
 
-    /** «4:35 5:59» в одном токене → два токена с пропорционально разделённой рамкой. */
+    /**
+     * «4:35 5:59», «Чоршанбе5:25», «5:25|7:05» в одном токене → отдельные токены
+     * с пропорционально разделённой рамкой.
+     */
     private fun splitMultiTime(t: OcrToken): List<OcrToken> {
         val found = TimeParser.findAll(t.text)
-        if (found.size < 2) return listOf(t)
-        val len = t.text.length.coerceAtLeast(1)
-        return found.map { (_, s, e) ->
-            val l = t.box.left + t.box.width * s / len
-            val r = t.box.left + t.box.width * e / len
-            t.copy(text = t.text.substring(s, e), box = Box(l, t.box.top, r.coerceAtLeast(l + 1), t.box.bottom))
+        if (found.isEmpty()) return listOf(t)
+        val text = t.text
+        val ranges = ArrayList<Pair<Int, Int>>()
+        var pos = 0
+        for ((_, st, en) in found) {
+            if (st > pos) ranges += pos to st
+            ranges += st to en
+            pos = en
+        }
+        if (pos < text.length) ranges += pos to text.length
+        val meaningful = ranges.filter { (a, b) -> text.substring(a, b).count { it.isLetterOrDigit() } >= 1 }
+        if (meaningful.size <= 1) return listOf(t)
+        val len = text.length.coerceAtLeast(1)
+        return meaningful.map { (a, b) ->
+            val l = t.box.left + t.box.width * a / len
+            val r = (t.box.left + t.box.width * b / len).coerceAtLeast(l + 1)
+            t.copy(text = text.substring(a, b).trim(), box = Box(l, t.box.top, r, t.box.bottom))
         }
     }
 
@@ -238,7 +274,7 @@ object ScheduleParser {
 
     // ---------- Раскладка: строки = дни ----------
 
-    private fun parseDayRows(rows: List<Row>): Triple<Layout, List<RawDay>, List<DetectedColumn>> {
+    private fun parseDayRows(rows: List<Row>): Stage {
         val candidate = rows.filter { r ->
             r.times.size >= 3 || (r.times.size == 2 && r.items.any { it.kind == Kind.INT || it.kind == Kind.DATE })
         }
@@ -259,20 +295,39 @@ object ScheduleParser {
         val firstColLeft = assigned.mapNotNull { a -> keep.firstOrNull()?.let { a[it]?.box?.left } }.minOrNull()?.toDouble()
             ?: Double.MAX_VALUE
 
+        // Заголовки — строки выше первой строки данных.
+        val firstY = candidate.firstOrNull()?.y ?: 0.0
+        val headerRows = rows.filter { it.y < firstY && it !in candidate }
+
+        // Столбцы чисел в области даты: бывает два (хиджри и григорианский) — запоминаем все.
+        val dateAreas = candidate.mapIndexed { ri, row ->
+            val used = assigned[ri].values.toSet()
+            row.items.filter { it !in used && it.x < firstColLeft }
+        }
+        val intRows = dateAreas.map { area -> area.filter { it.kind == Kind.INT } }
+        val intCenters = columnCenters(intRows)
+        // Столбец, над которым написано название месяца («Ноябр – Декабр»), — григорианский.
+        val monthCol = headerRows.flatMap { it.items }
+            .filter { it.text.split(Regex("""[^\p{L}]+""")).any { w -> Dictionaries.matchMonth(w) != null } }
+            .mapNotNull { m -> intCenters.indices.minByOrNull { abs(intCenters[it] - m.x) }?.takeIf { abs(intCenters[it] - m.x) < spacing(intCenters).coerceAtMost(m.box.width * 2.0 + 50) } }
+            .mostFrequent()
+
         val raw = candidate.mapIndexed { ri, row ->
             val a = assigned[ri]
             val values = a.filterKeys { it in colIndex }.map { (c, item) -> colIndex.getValue(c) to item.time!! }.toMap()
             val used = a.values.toSet()
             // Область даты — всё, что левее первого столбца времени, + сам «столбец-дата».
-            val dateArea = row.items.filter { it !in used && it.x < firstColLeft } +
-                dateCols.mapNotNull { a[it] }.map { it.copy(kind = Kind.DATE) }
+            val dateArea = dateAreas[ri] + dateCols.mapNotNull { a[it] }.map { it.copy(kind = Kind.DATE) }
             val rightArea = row.items.filter { it !in used && it.x >= firstColLeft && it.kind == Kind.WORD }
-            RawDay(dateInfoOf(dateArea, rightArea), values)
+            val dayCols = if (intCenters.size >= 2) {
+                val byCol = assign(intRows[ri], intCenters)
+                intCenters.indices.map { byCol[it]?.text?.toIntOrNull() }
+            } else emptyList()
+            var info = dateInfoOf(dateArea, rightArea).copy(dayColumns = dayCols)
+            if (monthCol != null && dayCols.getOrNull(monthCol) != null) info = info.copy(dayOfMonth = dayCols[monthCol])
+            RawDay(info, values)
         }
-
-        // Заголовки — строки выше первой строки данных.
-        val firstY = candidate.firstOrNull()?.y ?: 0.0
-        val headerRows = rows.filter { it.y < firstY && it !in candidate }
+        val headerBottom = candidate.flatMap { it.items }.minOfOrNull { it.box.top }
         val named = matchHeaders(headerRows, centers)
 
         val avg = centers.indices.map { c -> raw.mapNotNull { it.values[c] }.averageMinutes() }
@@ -287,7 +342,7 @@ object ScheduleParser {
                 samples = raw.mapNotNull { it.values[c] }.take(3),
             )
         }
-        return Triple(Layout.DAY_ROWS, raw, columns)
+        return Stage(Layout.DAY_ROWS, raw, columns, headerBottom)
     }
 
     /** Ищет названия намазов в строках заголовка и привязывает к ближайшему столбцу. */
@@ -327,7 +382,7 @@ object ScheduleParser {
 
     // ---------- Раскладка: строки = намазы ----------
 
-    private fun parsePrayerRows(rows: List<Row>, prayerRows: List<Row>): Triple<Layout, List<RawDay>, List<DetectedColumn>> {
+    private fun parsePrayerRows(rows: List<Row>, prayerRows: List<Row>): Stage {
         val k = prayerRows.map { it.times.size }.mostFrequent() ?: 1
         // Строки со временем без распознанного названия тоже берём — пусть пользователь подтвердит.
         val dataRows = rows.filter { it in prayerRows || (it.times.size == k && it.times.size >= 1 && rows.indexOf(it) in rows.indexOf(prayerRows.first())..rows.indexOf(prayerRows.last())) }
@@ -367,7 +422,7 @@ object ScheduleParser {
             }
             RawDay(info, values)
         }
-        return Triple(Layout.PRAYER_ROWS, raw, columns)
+        return Stage(Layout.PRAYER_ROWS, raw, columns)
     }
 
     // ---------- Даты ----------
@@ -472,6 +527,14 @@ object ScheduleParser {
     }
 
     // ---------- Утилиты ----------
+
+    /** Из нескольких месяцев на странице — более ранний (для «Декабр – Январ» это декабрь). */
+    private fun List<Int>.earliestCyclic(): Int? {
+        val set = toSortedSet()
+        if (set.isEmpty()) return null
+        if (set.size == 1) return set.first()
+        return if (set.first() == 1 && set.last() == 12) 12 else set.first()
+    }
 
     private fun <T> List<T>.mostFrequent(): T? = groupingBy { it }.eachCount().maxByOrNull { it.value }?.key
 

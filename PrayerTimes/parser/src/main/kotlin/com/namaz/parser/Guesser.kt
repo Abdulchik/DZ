@@ -30,6 +30,22 @@ object Guesser {
         return solve(avgMinutes, emptyMap()) ?: avgMinutes.indices.associateWith { null }
     }
 
+    /** Допустимые окна (минуты): 12:07 никак не может быть Фаджром. */
+    private val window = mapOf(
+        Prayer.FAJR to 120.0..560.0,
+        Prayer.SUNRISE to 240.0..620.0,
+        Prayer.DHUHR to 600.0..900.0,
+        Prayer.ASR to 780.0..1140.0,
+        Prayer.MAGHRIB to 900.0..1320.0,
+        Prayer.ISHA to 960.0..1440.0,
+    )
+
+    private fun plausible(avg: Double?, p: Prayer): Boolean {
+        if (avg == null) return true
+        val w = window.getValue(p)
+        return avg in w || (p.ordinal >= Prayer.DHUHR.ordinal && avg + 720 in w) || (p == Prayer.ISHA && avg < 120)
+    }
+
     private fun cost(avg: Double?, p: Prayer): Double {
         if (avg == null) return 3.0
         val e = expected.getValue(p)
@@ -52,7 +68,7 @@ object Guesser {
             if (i < n && i !in named) relax(dp, from, i + 1, j, cur + SKIP_COLUMN_COST, 0)
             if (j < m && prayers[j] !in namedPrayers) relax(dp, from, i, j + 1, cur + skipPrayerCost.getValue(prayers[j]), 1)
             if (i < n && j < m) {
-                val ok = named[i]?.let { it == prayers[j] } ?: (prayers[j] !in namedPrayers)
+                val ok = named[i]?.let { it == prayers[j] } ?: (prayers[j] !in namedPrayers && plausible(avg[i], prayers[j]))
                 if (ok) relax(dp, from, i + 1, j + 1, cur + cost(avg[i], prayers[j]), 2)
             }
         }

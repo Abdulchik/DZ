@@ -73,6 +73,8 @@ data class DateInfo(
     val month: Int? = null,
     val year: Int? = null,
     val weekday: DayOfWeek? = null,
+    /** Все числа строки по столбцам (например, день по хиджре и григорианский день). */
+    val dayColumns: List<Int?> = emptyList(),
 )
 
 /** «Сырая» строка расписания: значения по индексам обнаруженных столбцов времени. */
@@ -111,6 +113,8 @@ data class ParseResult(
     /** Месяц/год не найдены — спросить у пользователя. */
     val needsMonthYear: Boolean,
     val warnings: List<String> = emptyList(),
+    /** Y верхнего края первой строки данных — выше лежат заголовки (могут быть повёрнуты на 90°). */
+    val headerBottom: Int? = null,
 ) {
     val isEmpty: Boolean get() = days.isEmpty()
 }

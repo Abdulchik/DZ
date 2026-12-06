@@ -29,26 +29,47 @@ object TimeParser {
     private val compact = Regex("""^([01]?\d|2[0-3])([0-5]\d)$""")
 
     /** Если токен «в основном цифры», заменяет похожие буквы цифрами. */
-    fun normalizeDigits(raw: String): String {
-        val s = raw.trim()
+    fun normalizeDigits(raw: String): String = fixDigits(raw.trim())
+
+    /** То же, но без обрезки пробелов: длина и позиции символов сохраняются. */
+    private fun fixDigits(s: String): String {
         val digits = s.count { it.isDigit() }
         if (digits < 2) return s
-        val letters = s.count { it.isLetter() || it == '|' || it == '!' }
+        val letters = s.count { it.isLetter() || it == '!' }
         if (letters > digits) return s
-        val sb = StringBuilder()
+        val sb = StringBuilder(s.length)
         for (c in s) sb.append(if (c.isDigit()) c else digitFix[c] ?: c)
         return sb.toString()
     }
 
     fun isFullDate(text: String) = fullDate.containsMatchIn(text)
 
-    /** Все значения времени, найденные в строке, с позицией (индекс начала, индекс конца). */
+    /** Линии таблицы, которые OCR приклеивает к числам: «5:25|7:05», «|5:25». */
+    private val gridBetween = Regex("""(?<=\d)\s*[|\[\]/\\]+\s*(?=\d)""")
+    private val gridEdge = Regex("""^[|\[\]/\\]+|[|\[\]/\\]+$""")
+    /** Склеенные без пробела значения: «5:257:05». */
+    private val glued = Regex("""([01]?\d|2[0-3])\s?[:.,;]\s?([0-5]\d)""")
+
+    private fun cleanGrid(raw: String) = gridEdge.replace(gridBetween.replace(raw.trim(), " "), "")
+
+    /** Все значения времени, найденные в строке, с позицией (индекс начала, индекс конца) в исходной строке. */
     fun findAll(text: String): List<Triple<LocalTime, Int, Int>> {
-        val s = normalizeDigits(text)
-        if (isFullDate(s)) return emptyList()
-        return strict.findAll(s).map {
+        // Замена линий на пробел той же длины не сдвигает позиции символов.
+        val spaced = text.replace(Regex("""[|\[\]/\\]"""), " ")
+        if (isFullDate(normalizeDigits(cleanGrid(text)))) return emptyList()
+        val base = fixDigits(spaced)
+        val strictFound = strict.findAll(base).map {
             Triple(LocalTime.of(it.groupValues[1].toInt(), it.groupValues[2].toInt()), it.range.first, it.range.last + 1)
         }.toList()
+        if (strictFound.isNotEmpty()) return strictFound
+        // Несколько значений, склеенных без пробела.
+        val seps = base.count { it == ':' || it == '.' }
+        if (seps >= 2) {
+            return glued.findAll(base).map {
+                Triple(LocalTime.of(it.groupValues[1].toInt(), it.groupValues[2].toInt()), it.range.first, it.range.last + 1)
+            }.toList()
+        }
+        return emptyList()
     }
 
     /** Время с разделителем, например «4:35», «04.35», «16:35». */
